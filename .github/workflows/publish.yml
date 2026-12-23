@@ -1,0 +1,65 @@
+name: Publish signed Systems assets
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        required: true
+        type: string
+      manifest_sha256:
+        required: true
+        type: string
+permissions:
+  contents: write
+  id-token: write
+concurrency:
+  group: systems-release
+  cancel-in-progress: false
+jobs:
+  sign-and-publish:
+    if: github.ref == 'refs/heads/main' && github.repository == 'kyleok/systems-agent-downloads'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: v3.1.7
+      - name: Sign, independently verify, and publish the exact staged asset set
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          MANIFEST_SHA: ${{ inputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$MANIFEST_SHA" =~ ^[a-f0-9]{64}$ ]]
+          d=$(mktemp -d)
+          trap 'rm -f -- "$d/release-private.pem"' EXIT
+          cd "$d"
+          export ARCHIVE="systems-agent-$VERSION.tar.gz"
+          test "$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          gh release download "$VERSION" --repo "$GITHUB_REPOSITORY" --pattern "$ARCHIVE" --pattern manifest.json --pattern verify_install.py
+          printf '%s  manifest.json\n' "$MANIFEST_SHA" | sha256sum --check --status
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          m=json.loads(pathlib.Path("manifest.json").read_text())
+          assert m["version"]==os.environ["VERSION"]
+          assert m["schema"]=="systems-public-agent-v1"
+          assert set(m["files"])=={"activate_linux.py","enroll.py","fingerprint.py","telegraf.conf.example"}
+          for entry,name in ((m["archive"],os.environ["ARCHIVE"]),(m["verifier"],"verify_install.py")):
+              assert entry["name"]==name
+              assert hashlib.sha256(pathlib.Path(name).read_bytes()).hexdigest()==entry["sha256"]
+          PY
+          openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out release-private.pem
+          openssl pkey -in release-private.pem -pubout -out release-public.pem
+          openssl dgst -sha256 -sign release-private.pem -out manifest.sig manifest.json
+          rm -- release-private.pem
+          cosign sign-blob --yes --bundle release-public.sigstore.json release-public.pem
+          cosign verify-blob --bundle release-public.sigstore.json \
+            --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/publish.yml@refs/heads/main" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com release-public.pem
+          openssl dgst -sha256 -verify release-public.pem -signature manifest.sig manifest.json
+          python3 verify_install.py --source "$d" --public-key release-public.pem --version "$VERSION" --install-dir "$d/verified"
+          gh release upload "$VERSION" --repo "$GITHUB_REPOSITORY" manifest.sig release-public.pem release-public.sigstore.json
+          gh release edit "$VERSION" --repo "$GITHUB_REPOSITORY" --draft=false
