@@ -46,7 +46,7 @@ jobs:
           m=json.loads(pathlib.Path("manifest.json").read_text())
           assert m["version"]==os.environ["VERSION"]
           assert m["schema"]=="systems-public-agent-v1"
-          assert set(m["files"])=={"activate_linux.py","enroll.py","fingerprint.py","telegraf.conf.example"}
+          assert set(m["files"])=={"activate_linux.py","enroll.py","fingerprint.py","hardware_temperature.py","telegraf.conf.example"}
           for entry,name in ((m["archive"],os.environ["ARCHIVE"]),(m["verifier"],"verify_install.py")):
               assert entry["name"]==name
               assert hashlib.sha256(pathlib.Path(name).read_bytes()).hexdigest()==entry["sha256"]
