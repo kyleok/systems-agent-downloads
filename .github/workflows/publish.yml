@@ -8,6 +8,9 @@ on:
       manifest_sha256:
         required: true
         type: string
+      windows_manifest_sha256:
+        required: false
+        type: string
 permissions:
   contents: write
   id-token: write
@@ -28,6 +31,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
+          WINDOWS_MANIFEST_SHA: ${{ inputs.windows_manifest_sha256 }}
           MANIFEST_SHA: ${{ inputs.manifest_sha256 }}
         run: |
           set -euo pipefail
@@ -51,9 +55,35 @@ jobs:
               assert entry["name"]==name
               assert hashlib.sha256(pathlib.Path(name).read_bytes()).hexdigest()==entry["sha256"]
           PY
+          if [[ -n "$WINDOWS_MANIFEST_SHA" ]]; then
+            [[ "$WINDOWS_MANIFEST_SHA" =~ ^[a-f0-9]{64}$ ]]
+            gh release download "$VERSION" --repo "$GITHUB_REPOSITORY" --pattern "systems-agent-windows-$VERSION.zip" --pattern windows-manifest.json --pattern upgrade_windows.ps1
+            printf '%s  windows-manifest.json\n' "$WINDOWS_MANIFEST_SHA" | sha256sum --check --status
+            python3 - <<'PY'
+          import hashlib, json, os, pathlib, zipfile
+          m = json.loads(pathlib.Path("windows-manifest.json").read_text())
+          l = json.loads(pathlib.Path("manifest.json").read_text())
+          name = "systems-agent-windows-" + os.environ["VERSION"] + ".zip"
+          assert set(m) == {"schema", "version", "commit", "archive", "upgrader", "files"}
+          assert m["schema"] == "systems-windows-agent-v1"
+          assert m["version"] == l["version"] and m["commit"] == l["commit"]
+          assert set(m["files"]) == {"enroll.py", "fingerprint.py", "temperature.ps1", "inventory_windows.ps1"}
+          for entry, file in ((m["archive"],name),(m["upgrader"],"upgrade_windows.ps1")):
+              assert entry["name"] == file
+              assert hashlib.sha256(pathlib.Path(file).read_bytes()).hexdigest() == entry["sha256"]
+          with zipfile.ZipFile(name) as z:
+              assert len(z.namelist()) == len(m["files"]) and set(z.namelist()) == set(m["files"])
+              for info in z.infolist():
+                  assert not info.is_dir() and 0 < info.file_size <= 512*1024
+                  assert hashlib.sha256(z.read(info)).hexdigest() == m["files"][info.filename]
+          PY
+          fi
           openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out release-private.pem
           openssl pkey -in release-private.pem -pubout -out release-public.pem
           openssl dgst -sha256 -sign release-private.pem -out manifest.sig manifest.json
+          if [[ -n "$WINDOWS_MANIFEST_SHA" ]]; then
+            openssl dgst -sha256 -sign release-private.pem -out windows-manifest.sig windows-manifest.json
+          fi
           rm -- release-private.pem
           cosign sign-blob --yes --bundle release-public.sigstore.json release-public.pem
           cosign verify-blob --bundle release-public.sigstore.json \
@@ -62,4 +92,8 @@ jobs:
           openssl dgst -sha256 -verify release-public.pem -signature manifest.sig manifest.json
           python3 verify_install.py --source "$d" --public-key release-public.pem --version "$VERSION" --install-dir "$d/verified"
           gh release upload "$VERSION" --repo "$GITHUB_REPOSITORY" manifest.sig release-public.pem release-public.sigstore.json
+          if [[ -n "$WINDOWS_MANIFEST_SHA" ]]; then
+            openssl dgst -sha256 -verify release-public.pem -signature windows-manifest.sig windows-manifest.json
+            gh release upload "$VERSION" --repo "$GITHUB_REPOSITORY" windows-manifest.sig
+          fi
           gh release edit "$VERSION" --repo "$GITHUB_REPOSITORY" --draft=false
